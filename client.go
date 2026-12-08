@@ -188,11 +188,13 @@ func (c *Client) Do(ctx context.Context, method, path string, body, output any) 
 	}
 	target := c.baseURL.ResolveReference(relative)
 	var requestBody io.Reader
+	var encoded []byte
 	if body != nil {
-		encoded, err := json.Marshal(body)
+		encoded, err = json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("encode Rivergate request: %w", err)
 		}
+		defer clear(encoded)
 		requestBody = bytes.NewReader(encoded)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, target.String(), requestBody)
@@ -215,6 +217,7 @@ func (c *Client) Do(ctx context.Context, method, path string, body, output any) 
 	if err != nil {
 		return fmt.Errorf("read Rivergate response: %w", err)
 	}
+	defer clear(data)
 	if len(data) > maxResponseBytes {
 		return errors.New("Rivergate API response exceeds the 4 MiB SDK limit")
 	}
@@ -282,6 +285,40 @@ type Secret struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
+// KMSKey is non-secret metadata for one project-scoped customer-managed key.
+type KMSKey struct {
+	ID             string    `json:"id"`
+	OrganizationID string    `json:"organization_id"`
+	ProjectID      string    `json:"project_id"`
+	Name           string    `json:"name"`
+	Status         string    `json:"status"`
+	ActiveVersion  uint32    `json:"active_version"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// KMSEnvelope contains authenticated ciphertext. Nonce and ciphertext fields
+// are base64 encoded by JSON and contain no plaintext.
+type KMSEnvelope struct {
+	FormatVersion uint16 `json:"format_version"`
+	Algorithm     string `json:"algorithm"`
+	KeyID         string `json:"key_id"`
+	KeyVersion    uint32 `json:"key_version"`
+	Nonce         []byte `json:"nonce"`
+	Ciphertext    []byte `json:"ciphertext"`
+	Context       string `json:"context,omitempty"`
+}
+
+// KMSDataKey returns a plaintext DEK once alongside its wrapped form. Keep the
+// plaintext key in memory only and clear it when the caller is done.
+type KMSDataKey struct {
+	KeyID        string `json:"key_id"`
+	KeyVersion   uint32 `json:"key_version"`
+	PlaintextKey []byte `json:"plaintext_key"`
+	EncryptedKey []byte `json:"encrypted_key"`
+	DataKeyID    string `json:"data_key_id"`
+}
+
 type SecretInput struct {
 	Name        string     `json:"name"`
 	Description string     `json:"description"`
@@ -315,6 +352,75 @@ func (c *Client) ListEnvironments(ctx context.Context, organization, project str
 	var result Page[Environment]
 	err := c.Do(ctx, http.MethodGet, path, nil, &result)
 	return result.Items, err
+}
+
+func (c *Client) ListKMSKeys(ctx context.Context, organization, project string) ([]KMSKey, error) {
+	var result Page[KMSKey]
+	err := c.Do(ctx, http.MethodGet, kmsProjectPath(organization, project)+"/keys", nil, &result)
+	return result.Items, err
+}
+
+func (c *Client) CreateKMSKey(ctx context.Context, organization, project, name string) (KMSKey, error) {
+	var result KMSKey
+	err := c.Do(ctx, http.MethodPost, kmsProjectPath(organization, project)+"/keys", struct {
+		Name string `json:"name"`
+	}{Name: name}, &result)
+	return result, err
+}
+
+func (c *Client) RotateKMSKey(ctx context.Context, organization, project, key string) (KMSKey, error) {
+	var result KMSKey
+	err := c.Do(ctx, http.MethodPost, kmsKeyPath(organization, project, key)+"/rotate", struct{}{}, &result)
+	return result, err
+}
+
+func (c *Client) SetKMSKeyStatus(ctx context.Context, organization, project, key, status string) (KMSKey, error) {
+	var result KMSKey
+	err := c.Do(ctx, http.MethodPut, kmsKeyPath(organization, project, key), struct {
+		Status string `json:"status"`
+	}{Status: status}, &result)
+	return result, err
+}
+
+func (c *Client) DestroyKMSKey(ctx context.Context, organization, project, key string) error {
+	return c.Do(ctx, http.MethodDelete, kmsKeyPath(organization, project, key), nil, nil)
+}
+
+func (c *Client) EncryptKMS(ctx context.Context, organization, project, key string, plaintext []byte, contextValue string) (KMSEnvelope, error) {
+	var result KMSEnvelope
+	err := c.Do(ctx, http.MethodPost, kmsKeyPath(organization, project, key)+"/encrypt", struct {
+		Plaintext []byte `json:"plaintext"`
+		Context   string `json:"context,omitempty"`
+	}{Plaintext: plaintext, Context: contextValue}, &result)
+	return result, err
+}
+
+func (c *Client) DecryptKMS(ctx context.Context, organization, project string, envelope KMSEnvelope) ([]byte, error) {
+	var result struct {
+		Plaintext []byte `json:"plaintext"`
+	}
+	err := c.Do(ctx, http.MethodPost, kmsKeyPath(organization, project, envelope.KeyID)+"/decrypt", struct {
+		Envelope KMSEnvelope `json:"envelope"`
+	}{Envelope: envelope}, &result)
+	return result.Plaintext, err
+}
+
+func (c *Client) GenerateKMSDataKey(ctx context.Context, organization, project, key string) (KMSDataKey, error) {
+	var result KMSDataKey
+	err := c.Do(ctx, http.MethodPost, kmsKeyPath(organization, project, key)+"/data-keys", struct{}{}, &result)
+	return result, err
+}
+
+func (c *Client) DecryptKMSDataKey(ctx context.Context, organization, project, key string, dataKey KMSDataKey) ([]byte, error) {
+	var result struct {
+		PlaintextKey []byte `json:"plaintext_key"`
+	}
+	err := c.Do(ctx, http.MethodPost, kmsKeyPath(organization, project, key)+"/data-keys/decrypt", struct {
+		KeyVersion   uint32 `json:"key_version"`
+		DataKeyID    string `json:"data_key_id"`
+		EncryptedKey []byte `json:"encrypted_key"`
+	}{KeyVersion: dataKey.KeyVersion, DataKeyID: dataKey.DataKeyID, EncryptedKey: dataKey.EncryptedKey}, &result)
+	return result.PlaintextKey, err
 }
 
 func (c *Client) ListSecrets(ctx context.Context, organization, project, environment, cursor string, limit int) (Page[Secret], error) {
@@ -397,4 +503,12 @@ func (c *Client) ListSecretVersions(ctx context.Context, organization, project, 
 func secretBasePath(organization, project, environment, secret string) string {
 	return "/api/v1/organizations/" + url.PathEscape(organization) + "/projects/" + url.PathEscape(project) +
 		"/environments/" + url.PathEscape(environment) + "/secrets/" + url.PathEscape(secret)
+}
+
+func kmsProjectPath(organization, project string) string {
+	return "/api/v1/organizations/" + url.PathEscape(organization) + "/projects/" + url.PathEscape(project) + "/kms"
+}
+
+func kmsKeyPath(organization, project, key string) string {
+	return kmsProjectPath(organization, project) + "/keys/" + url.PathEscape(key)
 }

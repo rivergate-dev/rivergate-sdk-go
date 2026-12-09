@@ -99,6 +99,8 @@ type Certificate struct {
 	RevokedAt               *time.Time     `json:"revoked_at,omitempty"`
 	RevocationReason        *int           `json:"revocation_reason,omitempty"`
 	SupersedesCertificateID string         `json:"supersedes_certificate_id,omitempty"`
+	Provenance              string         `json:"provenance"`
+	ACMEAccountID           string         `json:"acme_account_id,omitempty"`
 	CreatedAt               time.Time      `json:"created_at"`
 }
 
